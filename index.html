@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Scam Shield" />
+  <meta name="theme-color" content="#080b12" />
+  <title>AI Scam Shield</title>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&display=swap');
+    *, *::before, *::after { box-sizing: border-box; -webkit-tap-highlight-color: transparent; margin: 0; padding: 0; }
+    html, body { height: 100%; background: #080b12; font-family: 'DM Mono', 'SF Mono', monospace; color: #ccc; overscroll-behavior: none; -webkit-text-size-adjust: 100%; }
+    ::-webkit-scrollbar { display: none; }
+    button { font-family: inherit; }
+    @keyframes spin    { to { transform: rotate(360deg); } }
+    @keyframes slideUp { from { transform: translateY(100%); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+    @keyframes pulse   { 0%,100%{ opacity:1; } 50%{ opacity:0.3; } }
+    @keyframes fadeIn  { from{ opacity:0; transform:translateY(6px); } to{ opacity:1; transform:translateY(0); } }
+    .spin { width:18px; height:18px; border:2px solid #ffffff10; border-top:2px solid #00c2ff; border-radius:50%; animation:spin 0.8s linear infinite; display:inline-block; }
+    .pulse { animation: pulse 1.8s infinite; }
+    .fade { animation: fadeIn 0.25s ease; }
+    .sheet-wrap { position:fixed; inset:0; z-index:100; background:rgba(0,0,0,0.75); backdrop-filter:blur(4px); display:flex; align-items:flex-end; }
+    .sheet { width:100%; max-height:88vh; overflow-y:auto; background:#0d1117; border-radius:20px 20px 0 0; padding-bottom:max(env(safe-area-inset-bottom),16px); border:1px solid #1e2530; border-bottom:none; animation:slideUp 0.28s cubic-bezier(.4,0,.2,1); }
+  </style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+// ─── CONFIG — replace with your Railway URL after deploying ──────────────────
+const API_BASE = "https://YOUR-RAILWAY-URL.up.railway.app";
+// ─────────────────────────────────────────────────────────────────────────────
+
+const SEV = {
+  critical:{ bg:"#ff2d2d18",border:"#ff2d2d55",text:"#ff5555",bar:"#ff2d2d",label:"CRITICAL",icon:"🚨" },
+  high:    { bg:"#ff7a0018",border:"#ff7a0055",text:"#ffaa44",bar:"#ff7a00",label:"HIGH",    icon:"⚠️" },
+  medium:  { bg:"#ffcc0018",border:"#ffcc0055",text:"#ffd700",bar:"#ffcc00",label:"MEDIUM",  icon:"🔶" },
+  safe:    { bg:"#00ff8818",border:"#00ff8855",text:"#00ff88",bar:"#00ff88",label:"SAFE",    icon:"✅" },
+};
+
+// ─── STATE ────────────────────────────────────────────────────────────────────
+let state = {
+  accounts: [], emails: [], stats: {critical:0,high:0,medium:0,safe:0,total:0},
+  filter: "flagged", selected: null, scanning: false, loading: true,
+  error: null, lastScan: null, countdown: 300, dismissed: new Set(), tab: "inbox",
+};
+let scanInterval = null, cdInterval = null;
+
+// ─── HELPERS ──────────────────────────────────────────────────────────────────
+const el = (tag, attrs={}, ...children) => {
+  const node = document.createElement(tag);
+  Object.entries(attrs).forEach(([k,v]) => {
+    if (k === "style" && typeof v === "object") Object.assign(node.style, v);
+    else if (k === "className") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2).toLowerCase(), v);
+    else node.setAttribute(k, v);
+  });
+  children.flat().forEach(c => {
+    if (c === null || c === undefined) return;
+    node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+  });
+  return node;
+};
+
+const api = async (path, opts={}) => {
+  const res = await fetch(`${API_BASE}${path}`, { credentials:"include", headers:{"Content-Type":"application/json"}, ...opts });
+  if (!res.ok) { const e = await res.json().catch(()=>{}); throw new Error(e?.error || `HTTP ${res.status}`); }
+  return res.json();
+};
+
+const fmt = s => `${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}`;
+
+const setState = (patch) => { Object.assign(state, patch); render(); };
+
+// ─── COMPONENTS ───────────────────────────────────────────────────────────────
+const Badge = (severity) => {
+  const c = SEV[severity] || SEV.safe;
+  return el("span", { style:{ background:c.bg, border:`1px solid ${c.border}`, color:c.text, padding:"2px 7px", borderRadius:"4px", fontSize:"9px", fontWeight:"800", letterSpacing:"0.12em" } }, c.label);
+};
+
+const ScoreBar = (score, severity) => {
+  const c = SEV[severity] || SEV.safe;
+  return el("div", { style:{ display:"flex", alignItems:"center", gap:"8px" } },
+    el("div", { style:{ flex:"1", height:"3px", background:"#ffffff0d", borderRadius:"2px", overflow:"hidden" } },
+      el("div", { style:{ width:`${score}%`, height:"100%", background:c.bar, borderRadius:"2px", transition:"width 0.8s" } })
+    ),
+    el("span", { style:{ fontSize:"10px", color:"#555", minWidth:"24px" } }, String(score))
+  );
+};
+
+const Spinner = () => el("div", { className:"spin" });
+
+// ─── SHEET ────────────────────────────────────────────────────────────────────
+const renderSheet = (email) => {
+  const c = SEV[email.severity] || SEV.safe;
+  const close = () => setState({ selected: null });
+  const dismiss = () => {
+    const d = new Set(state.dismissed); d.add(email.id);
+    setState({ dismissed: d, selected: null });
+  };
+
+  const wrap = el("div", { className:"sheet-wrap", onClick: close });
+  const sheet = el("div", { className:"sheet", onClick: e => e.stopPropagation() });
+
+  sheet.appendChild(
+    el("div", { style:{ display:"flex", justifyContent:"center", padding:"12px 0 4px" } },
+      el("div", { style:{ width:"36px", height:"4px", background:"#2a3444", borderRadius:"2px" } })
+    )
+  );
+
+  const body = el("div", { style:{ padding:"8px 20px 24px" } });
+
+  // Header row
+  body.appendChild(el("div", { style:{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:"16px" } },
+    Badge(email.severity),
+    el("span", { style:{ fontSize:"22px", fontWeight:"800", color:c.text } },
+      String(email.score),
+      el("span", { style:{ color:"#333", fontSize:"11px" } }, "/100")
+    )
+  ));
+
+  body.appendChild(el("h2", { style:{ color:"#fff", fontSize:"16px", fontWeight:"700", marginBottom:"12px", lineHeight:"1.4" } }, email.subject || "(no subject)"));
+
+  [["From", email.sender], ["Account", email.account], ["Date", email.date ? new Date(email.date).toLocaleString() : "Unknown"]].forEach(([l,v]) => {
+    body.appendChild(el("div", { style:{ display:"flex", gap:"10px", marginBottom:"6px" } },
+      el("span", { style:{ color:"#3a4a5a", fontSize:"11px", minWidth:"56px" } }, l),
+      el("span", { style:{ color:"#778899", fontSize:"12px", flex:"1", wordBreak:"break-all" } }, v)
+    ));
+  });
+
+  // Risk bar
+  const riskBox = el("div", { style:{ background:"#080b12", borderRadius:"10px", padding:"14px", margin:"14px 0", border:"1px solid #1e2530" } });
+  riskBox.appendChild(el("div", { style:{ display:"flex", justifyContent:"space-between", marginBottom:"10px" } },
+    el("span", { style:{ color:"#3a4a5a", fontSize:"11px" } }, "RISK SCORE"),
+    el("span", { style:{ color:c.text, fontSize:"11px" } }, email.score >= 70 ? "HIGH RISK" : email.score >= 45 ? "SUSPICIOUS" : email.score >= 20 ? "CAUTION" : "CLEAN")
+  ));
+  riskBox.appendChild(ScoreBar(email.score, email.severity));
+  body.appendChild(riskBox);
+
+  // Flags
+  if (email.flags && email.flags.length > 0) {
+    const flagWrap = el("div", { style:{ marginBottom:"14px" } });
+    flagWrap.appendChild(el("div", { style:{ color:"#3a4a5a", fontSize:"10px", letterSpacing:"0.1em", marginBottom:"8px" } }, `THREAT INDICATORS (${email.flags.length})`));
+    email.flags.forEach(f => {
+      flagWrap.appendChild(el("div", { style:{ display:"flex", alignItems:"center", gap:"8px", padding:"8px 12px", marginBottom:"5px", background:"#ff2d2d09", border:"1px solid #ff2d2d22", borderRadius:"8px" } },
+        el("span", { style:{ color:"#ff4444" } }, "⚑"),
+        el("span", { style:{ color:"#ff8888", fontSize:"12px" } }, f)
+      ));
+    });
+    body.appendChild(flagWrap);
+  }
+
+  // Preview
+  const prevWrap = el("div", { style:{ marginBottom:"20px" } });
+  prevWrap.appendChild(el("div", { style:{ color:"#3a4a5a", fontSize:"10px", letterSpacing:"0.1em", marginBottom:"8px" } }, "EMAIL PREVIEW"));
+  prevWrap.appendChild(el("p", { style:{ color:"#556677", fontSize:"12px", lineHeight:"1.7", background:"#080b12", padding:"12px", borderRadius:"8px", border:"1px solid #1e2530" } }, email.preview || "(No preview)"));
+  body.appendChild(prevWrap);
+
+  // Buttons
+  body.appendChild(el("div", { style:{ display:"flex", gap:"10px" } },
+    el("button", { onClick: dismiss, style:{ flex:"1", padding:"13px 0", background:"#1a2030", border:"1px solid #2a3444", borderRadius:"12px", color:"#6677aa", fontSize:"13px", fontWeight:"600", cursor:"pointer" } }, "✕ Dismiss"),
+    el("button", { style:{ flex:"1", padding:"13px 0", background:c.bg, border:`1px solid ${c.border}`, borderRadius:"12px", color:c.text, fontSize:"13px", fontWeight:"600", cursor:"pointer" } }, "🗑 Mark Spam")
+  ));
+
+  sheet.appendChild(body);
+  wrap.appendChild(sheet);
+  return wrap;
+};
+
+// ─── ACTIONS ──────────────────────────────────────────────────────────────────
+const loadAccounts = async () => {
+  try { const { accounts } = await api("/auth/accounts"); setState({ accounts, loading: false }); }
+  catch { setState({ accounts: [], loading: false }); }
+};
+
+const addAccount = async () => {
+  try { const { url } = await api("/auth/url"); window.location.href = url; }
+  catch { setState({ error: "Cannot reach backend. Check your Railway URL in index.html." }); }
+};
+
+const removeAccount = async (email) => {
+  await api(`/auth/accounts/${encodeURIComponent(email)}`, { method:"DELETE" });
+  setState({ accounts: state.accounts.filter(a => a.email !== email) });
+};
+
+const runScan = async () => {
+  if (state.scanning || state.accounts.length === 0) return;
+  setState({ scanning: true, error: null });
+  try {
+    const d = await api("/scan", { method:"POST", body: JSON.stringify({ maxResults: 50 }) });
+    setState({ emails: d.emails, stats: d.stats, lastScan: new Date(), countdown: 300, scanning: false });
+  } catch(e) { setState({ scanning: false, error: e.message }); }
+};
+
+const startAutoScan = () => {
+  if (scanInterval) return;
+  runScan();
+  scanInterval = setInterval(runScan, 300000);
+  cdInterval = setInterval(() => setState({ countdown: Math.max(0, state.countdown - 1) }), 1000);
+};
+
+// ─── RENDER ───────────────────────────────────────────────────────────────────
+const render = () => {
+  const app = document.getElementById("app");
+  app.innerHTML = "";
+
+  const { accounts, emails, stats, filter, selected, scanning, loading, error, lastScan, countdown, dismissed, tab } = state;
+
+  const filtered = emails.filter(e => {
+    if (dismissed.has(e.id)) return false;
+    if (filter === "all") return true;
+    if (filter === "flagged") return e.severity !== "safe";
+    return e.severity === filter;
+  });
+  const flagCount = emails.filter(e => !dismissed.has(e.id) && e.severity !== "safe").length;
+
+  // Loading screen
+  if (loading) {
+    app.appendChild(el("div", { style:{ minHeight:"100dvh", background:"#080b12", display:"flex", alignItems:"center", justifyContent:"center", flexDirection:"column", gap:"16px" } },
+      el("div", { style:{ fontSize:"44px" } }, "🛡️"),
+      Spinner(),
+      el("div", { style:{ color:"#333", fontSize:"12px" } }, "Loading...")
+    ));
+    return;
+  }
+
+  const root = el("div", { style:{ minHeight:"100dvh", background:"#080b12", maxWidth:"480px", margin:"0 auto", paddingBottom:"calc(72px + env(safe-area-inset-bottom, 0px))" } });
+
+  // Safe area
+  root.appendChild(el("div", { style:{ height:"env(safe-area-inset-top, 44px)", background:"#080b12" } }));
+
+  // Header
+  const liveColor = scanning ? "#ffcc00" : accounts.length ? "#00ff88" : "#333";
+  const header = el("div", { style:{ padding:"10px 18px", display:"flex", alignItems:"center", justifyContent:"space-between", background:"#080b12", position:"sticky", top:"env(safe-area-inset-top, 44px)", zIndex:"50", borderBottom:"1px solid #0f1520" } });
+  header.appendChild(el("div", { style:{ display:"flex", alignItems:"center", gap:"10px" } },
+    el("div", { style:{ width:"34px", height:"34px", borderRadius:"10px", background:"linear-gradient(135deg,#1a1f8f,#007acc)", display:"flex", alignItems:"center", justifyContent:"center", fontSize:"17px" } }, "🛡️"),
+    el("div", {},
+      el("div", { style:{ color:"#fff", fontSize:"14px", fontWeight:"700" } }, "Scam Shield"),
+      el("div", { style:{ color:"#2d4060", fontSize:"9px", letterSpacing:"0.1em" } }, `${accounts.length} ACCOUNT${accounts.length !== 1 ? "S" : ""} · ${scanning ? "SCANNING…" : "LIVE"}`)
+    )
+  ));
+  const hRight = el("div", { style:{ display:"flex", alignItems:"center", gap:"10px" } });
+  hRight.appendChild(el("div", { className: (scanning || accounts.length) ? "pulse" : "", style:{ width:"7px", height:"7px", borderRadius:"50%", background:liveColor, boxShadow:`0 0 7px ${liveColor}` } }));
+  if (accounts.length > 0) {
+    hRight.appendChild(el("button", { onClick: runScan, disabled: scanning, style:{ background:"#111822", border:"1px solid #1e2d3d", color: scanning ? "#2d4060" : "#4a7090", padding:"6px 10px", borderRadius:"8px", fontSize:"10px", cursor: scanning ? "not-allowed" : "pointer" } },
+      scanning ? "..." : "⟳ SCAN"
+    ));
+  }
+  header.appendChild(hRight);
+  root.appendChild(header);
+
+  // Error banner
+  if (error) {
+    root.appendChild(el("div", { style:{ margin:"10px 16px", padding:"10px 14px", background:"#ff2d2d12", border:"1px solid #ff2d2d33", borderRadius:"10px", color:"#ff7777", fontSize:"12px", display:"flex", justifyContent:"space-between", alignItems:"center" } },
+      el("span", {}, "⚠ " + error),
+      el("button", { onClick: () => setState({ error: null }), style:{ background:"none", border:"none", color:"#ff5555", cursor:"pointer", fontSize:"16px" } }, "×")
+    ));
+  }
+
+  // ── INBOX TAB ──
+  if (tab === "inbox") {
+    const inbox = el("div", { className:"fade" });
+
+    if (accounts.length === 0) {
+      const empty = el("div", { style:{ padding:"48px 24px", textAlign:"center" } });
+      empty.appendChild(el("div", { style:{ fontSize:"52px", marginBottom:"16px" } }, "📭"));
+      empty.appendChild(el("h2", { style:{ color:"#fff", fontSize:"18px", margin:"0 0 8px", fontWeight:"700" } }, "Connect Gmail"));
+      empty.appendChild(el("p", { style:{ color:"#445566", fontSize:"13px", lineHeight:"1.6", margin:"0 0 28px" } }, "Sign in with Google to start scanning your inbox for AI scams in real time."));
+      empty.appendChild(el("button", { onClick: addAccount, style:{ background:"linear-gradient(135deg,#1a1f8f,#007acc)", border:"none", borderRadius:"14px", color:"#fff", padding:"15px 32px", fontSize:"14px", fontWeight:"700", cursor:"pointer", width:"100%", maxWidth:"300px", boxShadow:"0 8px 24px #007acc33" } }, "Sign in with Google →"));
+      empty.appendChild(el("p", { style:{ color:"#2d3d50", fontSize:"10px", marginTop:"14px", lineHeight:"1.6" } }, "Read-only access · Your password is never shared · Revoke anytime"));
+      inbox.appendChild(empty);
+    } else {
+      // Stats grid
+      const grid = el("div", { style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:"8px", padding:"12px 14px 6px" } });
+      ["critical","high","medium","safe"].forEach(sev => {
+        const c = SEV[sev]; const active = filter === sev;
+        const card = el("div", { onClick: () => setState({ filter: active ? "flagged" : sev }), style:{ background: active ? c.bg : "#0d1117", border:`1px solid ${active ? c.border : "#1a2030"}`, borderRadius:"12px", padding:"12px 14px", cursor:"pointer" } });
+        card.appendChild(el("div", { style:{ fontSize:"18px", marginBottom:"4px" } }, c.icon));
+        card.appendChild(el("div", { style:{ color:c.text, fontSize:"22px", fontWeight:"800" } }, String(stats[sev] || 0)));
+        card.appendChild(el("div", { style:{ color:"#2d3d50", fontSize:"9px", letterSpacing:"0.12em", marginTop:"2px" } }, c.label));
+        grid.appendChild(card);
+      });
+      inbox.appendChild(grid);
+
+      // Filter pills
+      const pills = el("div", { style:{ display:"flex", gap:"6px", padding:"8px 14px", overflowX:"auto" } });
+      [{ k:"flagged", l:`⚑ Flagged${flagCount ? ` (${flagCount})` : ""}` },{ k:"all",l:"All" },{ k:"critical",l:"Critical" },{ k:"high",l:"High" },{ k:"medium",l:"Medium" },{ k:"safe",l:"Safe" }].forEach(({ k, l }) => {
+        pills.appendChild(el("button", { onClick: () => setState({ filter: k }), style:{ flexShrink:"0", padding:"5px 11px", background: filter===k ? "#0e2040" : "transparent", border: filter===k ? "1px solid #00c2ff44" : "1px solid #1a2030", borderRadius:"20px", color: filter===k ? "#00c2ff" : "#3a5070", fontSize:"10px", cursor:"pointer", whiteSpace:"nowrap" } }, l));
+      });
+      inbox.appendChild(pills);
+
+      if (!scanning && lastScan) {
+        inbox.appendChild(el("div", { style:{ textAlign:"center", color:"#1e2d3d", fontSize:"10px", paddingBottom:"6px" } }, `Next scan ${fmt(countdown)} · ${lastScan.toLocaleTimeString()}`));
+      }
+
+      if (scanning && emails.length === 0) {
+        const scanMsg = el("div", { style:{ padding:"50px 24px", textAlign:"center" } });
+        scanMsg.appendChild(el("div", { style:{ marginBottom:"14px" } }, Spinner()));
+        scanMsg.appendChild(el("div", { style:{ color:"#00c2ff", fontSize:"13px" } }, "Scanning your inboxes…"));
+        scanMsg.appendChild(el("div", { style:{ color:"#1e2d3d", fontSize:"11px", marginTop:"6px" } }, "Analyzing headers, content & sender reputation"));
+        inbox.appendChild(scanMsg);
+      }
+
+      // Email list
+      const list = el("div", { style:{ padding:"4px 14px 12px", display:"flex", flexDirection:"column", gap:"8px" } });
+      if (!scanning && filtered.length === 0) {
+        list.appendChild(el("div", { style:{ padding:"48px 20px", textAlign:"center", background:"#0d1117", borderRadius:"14px", border:"1px solid #1a2030" } },
+          el("div", { style:{ fontSize:"36px", marginBottom:"10px" } }, "✅"),
+          el("div", { style:{ color:"#00ff88", fontSize:"13px" } }, "All clear in this view")
+        ));
+      }
+      filtered.forEach((email) => {
+        const c = SEV[email.severity] || SEV.safe;
+        const card = el("div", { onClick: () => setState({ selected: email }), style:{ background:"#0d1117", border:`1px solid ${email.severity !== "safe" ? c.border : "#1a2030"}`, borderRadius:"14px", padding:"13px 14px", cursor:"pointer", opacity: email.read ? "0.72" : "1" } });
+        // Top row
+        const topRow = el("div", { style:{ display:"flex", justifyContent:"space-between", alignItems:"flex-start", marginBottom:"6px" } });
+        const leftTags = el("div", { style:{ display:"flex", gap:"6px", flexWrap:"wrap", alignItems:"center", flex:"1", minWidth:"0" } });
+        leftTags.appendChild(Badge(email.severity));
+        leftTags.appendChild(el("span", { style:{ background:"#111a28", border:"1px solid #1e2d3d", color:"#3a6080", padding:"1px 6px", borderRadius:"3px", fontSize:"9px" } }, email.account.replace(/@.*/, "")));
+        topRow.appendChild(leftTags);
+        topRow.appendChild(el("span", { style:{ color:"#2d3d50", fontSize:"10px", flexShrink:"0", marginLeft:"8px" } }, email.date ? new Date(email.date).toLocaleDateString([], { month:"short", day:"numeric" }) : ""));
+        card.appendChild(topRow);
+        card.appendChild(el("div", { style:{ color: email.read ? "#556677" : "#cce0f0", fontWeight: email.read ? "400" : "600", fontSize:"13px", whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis", marginBottom:"3px" } }, email.subject || "(no subject)"));
+        card.appendChild(el("div", { style:{ color:"#2d4060", fontSize:"10px", marginBottom:"8px" } }, email.sender));
+        card.appendChild(ScoreBar(email.score, email.severity));
+        if (email.flags && email.flags.length > 0) {
+          const flagRow = el("div", { style:{ display:"flex", gap:"4px", flexWrap:"wrap", marginTop:"7px" } });
+          email.flags.slice(0,3).forEach(f => flagRow.appendChild(el("span", { style:{ background:"#ff2d2d0a", border:"1px solid #ff2d2d1a", color:"#cc4444", fontSize:"8px", padding:"1px 5px", borderRadius:"3px" } }, f)));
+          if (email.flags.length > 3) flagRow.appendChild(el("span", { style:{ color:"#3a5070", fontSize:"8px" } }, `+${email.flags.length - 3} more`));
+          card.appendChild(flagRow);
+        }
+        list.appendChild(card);
+      });
+      inbox.appendChild(list);
+    }
+    root.appendChild(inbox);
+  }
+
+  // ── ACCOUNTS TAB ──
+  if (tab === "accounts") {
+    const acctTab = el("div", { className:"fade", style:{ padding:"16px 14px" } });
+    acctTab.appendChild(el("h2", { style:{ color:"#fff", fontSize:"15px", margin:"0 0 16px", fontWeight:"700" } }, "Connected Accounts"));
+    if (accounts.length === 0) {
+      acctTab.appendChild(el("div", { style:{ background:"#0d1117", border:"1px dashed #1a2d40", borderRadius:"14px", padding:"32px 20px", textAlign:"center", color:"#2d4060", fontSize:"12px" } }, "No accounts connected yet"));
+    }
+    accounts.forEach(acc => {
+      const row = el("div", { style:{ background:"#0d1117", border:"1px solid #1a2030", borderRadius:"14px", padding:"14px 16px", marginBottom:"10px", display:"flex", alignItems:"center", gap:"12px" } });
+      if (acc.picture) { const img = el("img", { src: acc.picture, alt:"" }); Object.assign(img.style, { width:"38px", height:"38px", borderRadius:"50%", border:"2px solid #1a3050" }); row.appendChild(img); }
+      const info = el("div", { style:{ flex:"1", minWidth:"0" } });
+      info.appendChild(el("div", { style:{ color:"#cce0f0", fontSize:"13px", fontWeight:"600", whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" } }, acc.name || acc.email));
+      info.appendChild(el("div", { style:{ color:"#2d5070", fontSize:"11px" } }, acc.email));
+      row.appendChild(info);
+      row.appendChild(el("button", { onClick: () => removeAccount(acc.email), style:{ background:"#1a0a0a", border:"1px solid #3a1515", color:"#aa3333", padding:"5px 10px", borderRadius:"8px", fontSize:"10px", cursor:"pointer" } }, "Remove"));
+      acctTab.appendChild(row);
+    });
+    acctTab.appendChild(el("button", { onClick: addAccount, style:{ width:"100%", padding:"14px", background:"linear-gradient(135deg,#111840,#0a2040)", border:"1px solid #1a4060", borderRadius:"14px", color:"#00c2ff", fontSize:"13px", fontWeight:"600", cursor:"pointer", marginTop:"8px" } }, "+ Add Gmail Account"));
+    acctTab.appendChild(el("p", { style:{ color:"#1e3040", fontSize:"10px", textAlign:"center", marginTop:"10px", lineHeight:"1.6" } }, "Read-only Gmail access · OAuth secured · Revoke anytime in Google Account settings"));
+    root.appendChild(acctTab);
+  }
+
+  // ── SETTINGS TAB ──
+  if (tab === "settings") {
+    const settingsTab = el("div", { className:"fade", style:{ padding:"16px 14px" } });
+    settingsTab.appendChild(el("h2", { style:{ color:"#fff", fontSize:"15px", margin:"0 0 16px", fontWeight:"700" } }, "Settings & Info"));
+    [["🔍","Scan Frequency","Every 5 minutes"],["📧","Emails Per Scan","50 most recent"],["🗓","Email Range","Last 7 days"],["🤖","Detection Patterns","20+ AI scam signatures"],["🔐","Access Level","Gmail read-only (OAuth 2.0)"],["📱","Platform","iPhone PWA"]].forEach(([icon,label,value]) => {
+      settingsTab.appendChild(el("div", { style:{ display:"flex", alignItems:"center", gap:"12px", padding:"13px 0", borderBottom:"1px solid #0f1520" } },
+        el("span", { style:{ fontSize:"18px", width:"26px" } }, icon),
+        el("div", { style:{ flex:"1", color:"#8899aa", fontSize:"13px" } }, label),
+        el("div", { style:{ color:"#3a5070", fontSize:"11px", textAlign:"right" } }, value)
+      ));
+    });
+    const backendBox = el("div", { style:{ marginTop:"20px", padding:"14px", background:"#0d1117", borderRadius:"12px", border:"1px solid #1a3050" } });
+    backendBox.appendChild(el("div", { style:{ color:"#3a6080", fontSize:"10px", letterSpacing:"0.1em", marginBottom:"8px" } }, "BACKEND"));
+    backendBox.appendChild(el("div", { style:{ color:"#2d5070", fontSize:"11px", wordBreak:"break-all" } }, API_BASE));
+    settingsTab.appendChild(backendBox);
+    const pwaBox = el("div", { style:{ marginTop:"12px", padding:"14px", background:"#0d1117", borderRadius:"12px", border:"1px solid #1a4020" } });
+    pwaBox.appendChild(el("div", { style:{ color:"#3a7040", fontSize:"10px", letterSpacing:"0.1em", marginBottom:"8px" } }, "📱 ADD TO HOME SCREEN"));
+    pwaBox.appendChild(el("div", { style:{ color:"#2d5030", fontSize:"11px", lineHeight:"1.7" } }, "In Safari: tap the Share button → \"Add to Home Screen\" → Add."));
+    settingsTab.appendChild(pwaBox);
+    root.appendChild(settingsTab);
+  }
+
+  // ── BOTTOM TAB BAR ──
+  const tabBar = el("div", { style:{ position:"fixed", bottom:"0", left:"50%", transform:"translateX(-50%)", width:"100%", maxWidth:"480px", background:"rgba(8,11,18,0.93)", backdropFilter:"blur(20px)", borderTop:"1px solid #0f1a26", paddingBottom:"env(safe-area-inset-bottom, 0px)", zIndex:"60" } });
+  const tabRow = el("div", { style:{ display:"flex" } });
+  [{ k:"inbox",icon:"📬",label:"Inbox",badge:flagCount>0?flagCount:null },{ k:"accounts",icon:"👤",label:"Accounts" },{ k:"settings",icon:"⚙️",label:"Settings" }].forEach(({ k, icon, label, badge }) => {
+    const btn = el("button", { onClick: () => setState({ tab: k }), style:{ flex:"1", padding:"10px 0 8px", background:"none", border:"none", cursor:"pointer", position:"relative" } });
+    btn.appendChild(el("div", { style:{ fontSize:"22px", lineHeight:"1", marginBottom:"3px" } }, icon));
+    btn.appendChild(el("div", { style:{ fontSize:"9px", color: tab===k ? "#00c2ff" : "#2d4060", fontWeight: tab===k ? "600" : "400", letterSpacing:"0.06em" } }, label));
+    if (badge) {
+      btn.appendChild(el("div", { style:{ position:"absolute", top:"6px", left:"50%", marginLeft:"4px", background:"#ff2d2d", color:"#fff", borderRadius:"9px", minWidth:"16px", height:"16px", fontSize:"9px", fontWeight:"800", display:"flex", alignItems:"center", justifyContent:"center", padding:"0 4px", border:"2px solid #080b12" } }, badge > 99 ? "99+" : String(badge)));
+    }
+    tabRow.appendChild(btn);
+  });
+  tabBar.appendChild(tabRow);
+  root.appendChild(tabBar);
+
+  // Sheet overlay
+  if (selected) root.appendChild(renderSheet(selected));
+
+  app.appendChild(root);
+};
+
+// ─── INIT ─────────────────────────────────────────────────────────────────────
+(async () => {
+  // Handle OAuth redirect
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("auth_success")) { window.history.replaceState({}, "", location.pathname); }
+  if (params.get("auth_error"))   { state.error = "Google sign-in failed: " + params.get("auth_error"); window.history.replaceState({}, "", location.pathname); }
+
+  render(); // show loading spinner
+  await loadAccounts();
+
+  // Start auto-scan if accounts already connected
+  if (state.accounts.length > 0) startAutoScan();
+})();
+</script>
+</body>
+</html>
